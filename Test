@@ -795,7 +795,7 @@ local TMS = (function()
 	end
 	local function loadString(src)
 		if type(src) ~= "string" then
-			return nil
+			return nil, "source was not a string"
 		end
 		-- Match the tiny remote loader's fallback chain. Some mobile executors
 		-- hide the compiler in getrenv/getfenv/shared or an executor table; the
@@ -827,26 +827,33 @@ local TMS = (function()
 			end
 		end
 		local seen = {}
+		local lastErr = "no loadstring/load implementation found"
+		local function attempt(fn, ...)
+			local ok, chunk = pcall(fn, ...)
+			if ok and type(chunk) == "function" then
+				return chunk
+			end
+			if ok then
+				lastErr = "compiler returned " .. type(chunk)
+			else
+				lastErr = tostring(chunk)
+			end
+			return nil
+		end
 		for _, fn in ipairs(candidates) do
 			if not seen[fn] then
 				seen[fn] = true
-				local ok, chunk = pcall(fn, src)
-				if ok and type(chunk) == "function" then
-					return chunk
-				end
-				ok, chunk = pcall(fn, src, "tms", "t")
-				if ok and type(chunk) == "function" then
-					return chunk
-				end
-				ok, chunk = pcall(fn, function()
-					return src
-				end, "tms")
-				if ok and type(chunk) == "function" then
+				local chunk = attempt(fn, src)
+					or attempt(fn, src, "tms", "t")
+					or attempt(fn, function()
+						return src
+					end, "tms")
+				if chunk then
 					return chunk
 				end
 			end
 		end
-		return nil
+		return nil, lastErr
 	end
 	local function currentSource()
 		if type(debug) ~= "table" or type(debug.getinfo) ~= "function" then
@@ -1571,19 +1578,56 @@ if type(winduiSource) ~= "string" or #winduiSource < 1000 then
 		return
 	end
 	winduiSource = fetched
-	G.__TMS_WINDUI_SOURCE = winduiSource
-	TMS.write("tms_windui_source.luau", winduiSource)
 end
 -- WindUI's remote icon pack is required here: its built-in branch waits on a
 -- GetIcons RemoteFunction that this game does not have.
 Loading.setStage("Compiling WindUI", #winduiSource .. " bytes received", 0.62)
-local loadedWind, windResult = pcall(function()
-	return TMS.loadString(winduiSource)()
-end)
-if not loadedWind or type(windResult) ~= "table" then
-	tmsFatal("WindUI failed to load", windResult)
+local function windDetail(text)
+	local full = tostring(text)
+	pcall(warn, "[tms] WindUI error: " .. full)
+	if #full > 240 then
+		return full:sub(1, 240) .. " ..."
+	end
+	return full
+end
+local windChunk, windCompileErr = TMS.loadString(winduiSource)
+if type(windChunk) ~= "function" then
+	pcall(function()
+		if type(delfile) == "function" then
+			delfile("tms_windui_source.luau")
+		end
+	end)
+	tmsFatal(
+		"WindUI failed to compile",
+		windDetail(windCompileErr or "no loadstring/load found in this executor")
+	)
 	return
 end
+local function windTrace(err)
+	if type(debug) == "table" and type(debug.traceback) == "function" then
+		local ok, tb = pcall(debug.traceback, tostring(err), 2)
+		if ok and type(tb) == "string" then
+			return tb
+		end
+	end
+	return tostring(err)
+end
+local loadedWind, windResult = xpcall(windChunk, windTrace)
+if not loadedWind or type(windResult) ~= "table" then
+	pcall(function()
+		if type(delfile) == "function" then
+			delfile("tms_windui_source.luau")
+		end
+	end)
+	tmsFatal("WindUI failed to load", windDetail(windResult))
+	return
+end
+-- Cache only after the library compiled and ran, so one bad build cannot
+-- poison every later launch on the same device.
+G.__TMS_WINDUI_SOURCE = winduiSource
+pcall(function()
+	TMS.write("tms_windui_source.luau", winduiSource)
+end)
 WindUI = windResult
 do
 	local LOOK_FILE = "tms_theme.txt"
