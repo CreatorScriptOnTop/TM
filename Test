@@ -3158,6 +3158,10 @@ local function applyNoFog(on)
 		end
 	end
 end
+-- Luau allows at most 200 locals per function. The hub outgrew that
+-- limit, so the rest of the file runs inside nested functions. Locals
+-- declared above remain visible inside them as upvalues.
+local function __tmsPart2()
 local VFX_CLASSES = {
 	ParticleEmitter = true,
 	Beam = true,
@@ -6739,6 +6743,7 @@ local function eventHostilesNear()
 	end
 	return n
 end
+local function __tmsPart3()
 local function eventHealth()
 	local char = LocalPlayer.Character
 	local h = char and char:FindFirstChildOfClass("Humanoid")
@@ -15417,3 +15422,8 @@ task.spawn(function()
 end)
 Loading.setStage("Ready", "Opening " .. HUB_NAME, 0.98)
 Loading.close()
+
+end
+__tmsPart3()
+end
+__tmsPart2()
