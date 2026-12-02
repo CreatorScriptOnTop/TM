@@ -87,8 +87,9 @@ end
 local IS_DELTA = executorFlag("DELTA_LOADED") ~= nil
 	or executorFlag("__DELTA_LOADED") ~= nil
 	or executorFlag("delta") ~= nil
--- Forced mobile sell path on PC/Real for testing.
-local FORCE_MOBILE = true
+-- Forced mobile sell path on PC/Real for testing. Keep off: desktop uses the
+-- desktop UI, while Delta/mobile still takes the mobile path on its own.
+local FORCE_MOBILE = false
 local IS_MOBILE = FORCE_MOBILE or UserInputService.TouchEnabled or IS_DELTA
 local Loading = (function()
 	local gui, card, titleLabel, subtitleLabel, statusLabel, fill
@@ -1134,6 +1135,13 @@ local state = {
 		fragSeen = 0,
 		fragTaken = 0,
 		fragMissed = 0,
+		worldSeen = 0,
+		worldTaken = 0,
+		worldMissed = 0,
+		tiantuiCycles = 0,
+		tiantuiBossFound = 0,
+		tiantuiKills = 0,
+		tiantuiChargeFails = 0,
 		antiAfkPokes = 0,
 		antiStunCleared = 0,
 		tpFound = 0,
@@ -1156,9 +1164,12 @@ local state = {
 		rescanDelay = 3,
 		speed = 1,
 		autoOpenTools = false,
+		skipOpenTools = {},
 		running = false,
 		autoFragment = false,
 		fragRunning = false,
+		autoWorldMap = false,
+		worldMapRunning = false,
 		autoSansta = false,
 		sanstaRunning = false,
 		autoTiantui = false,
@@ -1237,6 +1248,8 @@ local state = {
 		fishAxeBoss = "Sans",
 		mobCombo = false,
 		mobComboDelay = 0.05,
+		trollComboFires = 0,
+		trollComboLast = 0,
 		tpToPlayer = false,
 		tpSelectedPlayer = nil,
 	},
@@ -1274,10 +1287,7 @@ local state = {
 		serverClock = true,
 		perfOverlay = true,
 		spawnAlert = true,
-		tiantuiStopOnKill = true,
-		tiantuiAutoFarm = false,
-		tiantuiWaitAfterKill = 6,
-		tiantuiMaxCycles = 0,
+		tiantuiBossCycles = 1,
 		invisible = false,
 		thirdPerson = false,
 		camDistance = 20,
@@ -1287,7 +1297,185 @@ local state = {
 		whenFull = false,
 		fullAt = 20,
 	},
+	anti = {
+		admin = true,
+		dodging = false,
+		lastHop = 0,
+		stop = nil,
+	},
 }
+-- Auto Open Chest exclusions. Selecting a chest here keeps its tool in the
+-- backpack instead of activating it, so the chest can be farmed unopened.
+local CHEST_SKIP_FILE = "tms_chest_skip.txt"
+local KNOWN_CHEST_TOOL_NAMES = {
+	"Chest",
+	"Dark Chest",
+	"Fish Chest",
+	"Light Chest",
+	"Glitch Chest",
+	"Ruler Chest",
+	"Radioactive Chest",
+}
+local function normalizeChestName(name)
+	local value = tostring(name or "")
+	value = value:lower():gsub("%s+", " ")
+	value = value:gsub("^%s+", ""):gsub("%s+$", "")
+	return value
+end
+local function chestSkipValue(name)
+	if type(name) == "table" then
+		return name.Title or name.name or name.Name
+	end
+	return name
+end
+local function discoveredChestNames()
+	local names, seen = {}, {}
+	local function add(name)
+		name = tostring(name or "")
+		local key = normalizeChestName(name)
+		if key == "" or seen[key] then
+			return
+		end
+		seen[key] = true
+		names[#names + 1] = name
+	end
+	for _, name in ipairs(KNOWN_CHEST_TOOL_NAMES) do
+		add(name)
+	end
+	for _, name in ipairs(state.chest.skipOpenTools or {}) do
+		add(chestSkipValue(name))
+	end
+	add("All chests")
+	local roots = {}
+	pcall(function()
+		roots[#roots + 1] = LocalPlayer and LocalPlayer.Backpack
+		roots[#roots + 1] = LocalPlayer and LocalPlayer.Character
+		roots[#roots + 1] = game:GetService("ReplicatedStorage"):FindFirstChild("Storedstuff")
+	end)
+	for _, root in ipairs(roots) do
+		if root then
+			pcall(function()
+				for _, obj in ipairs(root:GetDescendants()) do
+					if obj:IsA("Tool") and tostring(obj.Name):lower():find("chest", 1, true) then
+						add(obj.Name)
+					end
+				end
+			end)
+		end
+	end
+	table.sort(names, function(a, b)
+		return normalizeChestName(a) < normalizeChestName(b)
+	end)
+	return names
+end
+local function chestToolSkipped(tool)
+	local wanted = normalizeChestName(tool and tool.Name)
+	if wanted == "" then
+		return false
+	end
+	for _, entry in ipairs(state.chest.skipOpenTools or {}) do
+		local name = normalizeChestName(chestSkipValue(entry))
+		if name == "all chests" or name == "all" or name == wanted then
+			return true
+		end
+	end
+	return false
+end
+local function loadChestSkipConfig()
+	local ok, data = pcall(TMS.read, CHEST_SKIP_FILE)
+	if not (ok and type(data) == "string" and data ~= "") then
+		return
+	end
+	local okDecode, decoded = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(data)
+	end)
+	if not (okDecode and type(decoded) == "table" and type(decoded.skip) == "table") then
+		return
+	end
+	state.chest.skipOpenTools = {}
+	for _, name in ipairs(decoded.skip) do
+		if type(chestSkipValue(name)) == "string" and chestSkipValue(name) ~= "" then
+			state.chest.skipOpenTools[#state.chest.skipOpenTools + 1] = chestSkipValue(name)
+		end
+	end
+end
+local function saveChestSkipConfig()
+	pcall(function()
+		local list = {}
+		for _, name in ipairs(state.chest.skipOpenTools or {}) do
+			local value = chestSkipValue(name)
+			if type(value) == "string" and value ~= "" then
+				list[#list + 1] = value
+			end
+		end
+		TMS.write(CHEST_SKIP_FILE, game:GetService("HttpService"):JSONEncode({ skip = list }))
+	end)
+end
+local function setChestSkipList(list)
+	state.chest.skipOpenTools = {}
+	if type(list) == "table" then
+		for _, name in ipairs(list) do
+			local value = chestSkipValue(name)
+			if type(value) == "string" and value ~= "" then
+				state.chest.skipOpenTools[#state.chest.skipOpenTools + 1] = value
+			end
+		end
+	end
+	saveChestSkipConfig()
+end
+loadChestSkipConfig()
+-- Anti detection settings survive re-executes and the auto-execute after a hop.
+local ANTI_FILE = "tms_anti.txt"
+local function loadAntiConfig()
+	-- In-memory copy covers executors where file access is unavailable; the
+	-- file is authoritative after a rejoin, which wipes getgenv.
+	pcall(function()
+		local pref = G.__TMS_ANTI_PREF
+		if type(pref) == "table" and type(pref.admin) == "boolean" then
+			state.anti.admin = pref.admin
+		end
+	end)
+	local ok, data = pcall(TMS.read, ANTI_FILE)
+	if not (ok and type(data) == "string" and data ~= "") then
+		return
+	end
+	local okDecode, decoded = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(data)
+	end)
+	if not (okDecode and type(decoded) == "table") then
+		return
+	end
+	if type(decoded.admin) == "boolean" then
+		state.anti.admin = decoded.admin
+	end
+end
+local function saveAntiConfig()
+	local adminOn = state.anti.admin and true or false
+	pcall(function()
+		G.__TMS_ANTI_PREF = { admin = adminOn }
+	end)
+	pcall(function()
+		TMS.write(ANTI_FILE, game:GetService("HttpService"):JSONEncode({
+			admin = adminOn,
+		}))
+	end)
+end
+loadAntiConfig()
+pcall(function()
+	G.__TMS_ANTI = {
+		load = loadAntiConfig,
+		save = saveAntiConfig,
+		set = function(key, value)
+			if key == "admin" and type(value) == "boolean" then
+				state.anti.admin = value
+			else
+				return false
+			end
+			saveAntiConfig()
+			return true
+		end,
+	}
+end)
 state.setToggle = function(name, v)
 	local t = state.uiToggles[name]
 	if not t then
@@ -3603,6 +3791,86 @@ end
 			"loader"
 		)
 	end
+-- Anti staff leaves the current server through serverHop.
+do
+	local STAFF_WORDS = {
+		"admin", "administrator", "staff", "owner", "mod", "moderator",
+		"developer", "dev", "creator", "founder", "manager", "helper", "support",
+	}
+	local function staffKeyword(value)
+		local text = tostring(value or ""):lower()
+		if text == "" then
+			return nil
+		end
+		for _, word in ipairs(STAFF_WORDS) do
+			if text:find("%f[%w]" .. word .. "%f[%W]") then
+				return word
+			end
+		end
+		return nil
+	end
+	local function staffMatch(player)
+		if player == LocalPlayer then
+			return nil
+		end
+		local word = staffKeyword(player:GetAttribute("Title"))
+		word = word or staffKeyword(player.DisplayName)
+		word = word or staffKeyword(player.Name)
+		return word
+	end
+	local function antiDodge(reason, detail)
+		if state.anti.dodging then
+			return
+		end
+		local now = os.clock()
+		if now - state.anti.lastHop < 20 then
+			return
+		end
+		state.anti.dodging = true
+		state.anti.lastHop = now
+		notify("Anti " .. reason, detail .. " - hopping now", "alert-triangle")
+		task.spawn(function()
+			serverHop()
+			task.wait(8)
+			state.anti.dodging = false
+		end)
+	end
+	local antiConnections = {}
+	pcall(function()
+		antiConnections[#antiConnections + 1] = Players.PlayerAdded:Connect(function(player)
+			task.wait(1)
+			if not state.anti.admin then
+				return
+			end
+			local word = staffMatch(player)
+			if word then
+				antiDodge("staff", player.Name .. " matched " .. word)
+			end
+		end)
+	end)
+	task.spawn(function()
+		while true do
+			if state.anti.admin then
+				for _, player in ipairs(Players:GetPlayers()) do
+					local word = staffMatch(player)
+					if word then
+						antiDodge("staff", player.Name .. " matched " .. word)
+						break
+					end
+				end
+			end
+			task.wait(1.5)
+		end
+	end)
+	state.anti.stop = function()
+		for _, connection in ipairs(antiConnections) do
+			pcall(function()
+				connection:Disconnect()
+			end)
+		end
+		table.clear(antiConnections)
+	end
+end
 local SELL_ITEMS = {
 	"Acid Cup",
 	"Blood Cup",
@@ -5194,8 +5462,12 @@ local function openChestTools()
 			end
 		end
 	end
-	local opened = 0
+	local opened, skipped = 0, 0
 	for _, tool in ipairs(tools) do
+		if chestToolSkipped(tool) then
+			skipped = skipped + 1
+			continue
+		end
 		pcall(function()
 			tool.Parent = char
 		end)
@@ -5208,6 +5480,7 @@ local function openChestTools()
 		end
 		task.wait(pace(0.1))
 	end
+	state.debug.skipOpenTools = skipped
 	return opened
 end
 local chestSweepConnection = nil
@@ -5379,7 +5652,7 @@ local function runLoop()
 				break
 			end
 			local coord = G.__TMS_FARM_COORD
-			if coord and (coord.doorsBusy or coord.doorsPending or coord.fragBusy) then
+			if coord and (coord.doorsBusy or coord.doorsPending or coord.fragBusy or coord.worldBusy) then
 				task.wait(0.25)
 				continue
 			end
@@ -5522,12 +5795,16 @@ end
 			"WeepingBoss",
 			"Weeping Boss",
 			"Weeping",
+			"Weeping God",
+			"Weeping God Boss",
 			"Bad Trolling",
 			"Prince of Blood",
 			"WhatOnceWas",
 			"Sansta",
 			"TianTui",
 			"Ruler",
+			"Ruler: Full Power",
+			"Ruler Full Power",
 		}
 		local BOSS_CONTAINERS = {
 			"Bosses",
@@ -5538,9 +5815,13 @@ end
 		local bossLabel = nil
 		local fragLabel = nil
 		local ascLabel = nil
+		local deityLabel = nil
+		local omniLabel = nil
 		local lastBosses = {}
 		local lastFrag = -1
 		local lastAsc = nil
+		local lastDeity = nil
+		local lastOmni = nil
 		local function containerAt(path)
 			local current = workspace
 			for part in string.gmatch(path, "[^/]+") do
@@ -5700,6 +5981,62 @@ end
 			end
 			return nil
 		end
+		local function worldSpawn(nameAliases, promptAliases)
+			local function matches(text)
+				local lower = string.lower(tostring(text))
+				for _, alias in ipairs(nameAliases) do
+					if string.find(lower, alias, 1, true) ~= nil then
+						return true
+					end
+				end
+				return false
+			end
+			local function promptMatches(inst)
+				local ok, prompt = pcall(function()
+					return inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+				end)
+				if not ok or not prompt then
+					return false
+				end
+				local text = string.lower(tostring(prompt.ObjectText) .. " " .. tostring(prompt.ActionText))
+				for _, alias in ipairs(promptAliases) do
+					if string.find(text, alias, 1, true) ~= nil then
+						return true
+					end
+				end
+				return false
+			end
+			local chests = workspace:FindFirstChild("ChestFolderThing")
+			if chests then
+				local ok, kids = pcall(function()
+					return chests:GetChildren()
+				end)
+				if ok then
+					for _, inst in ipairs(kids) do
+						if matches(inst.Name) or promptMatches(inst) then
+							return inst
+						end
+					end
+				end
+			end
+			local ok, kids = pcall(function()
+				return workspace:GetChildren()
+			end)
+			if ok then
+				for _, inst in ipairs(kids) do
+					if inst.Name ~= "OmniChestSpawn" and matches(inst.Name) then
+						return inst
+					end
+				end
+			end
+			return nil
+		end
+		local function currentDeityEssence()
+			return worldSpawn({ "deity essence", "deityessence", "deity" }, { "deity essence", "deityessence", "deity" })
+		end
+		local function currentOmniChest()
+			return worldSpawn({ "omni chest", "omniversal chest", "omnichest", "omniversalchest" }, { "omni chest", "omniversal chest", "omnichest", "omniversalchest" })
+		end
 		local function setRow(label, spawned, text)
 			if not label then
 				return
@@ -5713,15 +6050,19 @@ end
 			end
 		end
 		local function refresh()
-			if not bossLabel or not fragLabel or not ascLabel then
+			if not bossLabel or not fragLabel or not ascLabel or not deityLabel or not omniLabel then
 				return
 			end
 			local bosses = currentBosses()
 			local fragCount = currentFragCount()
 			local asc = currentAscRelic()
+			local deity = currentDeityEssence()
+			local omni = currentOmniChest()
 			setRow(bossLabel, #bosses > 0, #bosses > 0 and ("Spawned: " .. table.concat(bosses, ", ")) or nil)
 			setRow(fragLabel, fragCount > 0, fragCount > 0 and ("Spawned x" .. fragCount) or nil)
 			setRow(ascLabel, asc ~= nil, asc and "Spawned" or nil)
+			setRow(deityLabel, deity ~= nil, deity and ("Spawned: " .. deity.Name) or nil)
+			setRow(omniLabel, omni ~= nil, omni and ("Spawned: " .. omni.Name) or nil)
 			local nowBosses = {}
 			for _, name in ipairs(bosses) do
 				nowBosses[name] = true
@@ -5746,44 +6087,68 @@ end
 			elseif not asc and lastAsc then
 				notify("Spawn alert", "Asc Relic is gone.", "clock")
 			end
+			if deity and not lastDeity then
+				notify("Spawn alert", "Deity Essence has spawned.", "check")
+			elseif not deity and lastDeity then
+				notify("Spawn alert", "Deity Essence is gone.", "clock")
+			end
+			if omni and not lastOmni then
+				notify("Spawn alert", "Omni Chest has spawned.", "check")
+			elseif not omni and lastOmni then
+				notify("Spawn alert", "Omni Chest is gone.", "clock")
+			end
 			lastBosses = nowBosses
 			lastFrag = fragCount
 			lastAsc = asc
+			lastDeity = deity
+			lastOmni = omni
 		end
 		local function destroy()
 			running = false
-			local parent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-			local existing = parent and parent:FindFirstChild(GUI_NAME)
-			if existing then
-				pcall(function()
-					existing:Destroy()
-				end)
+			for _, parent in ipairs({ game:GetService("CoreGui"), LocalPlayer:FindFirstChildOfClass("PlayerGui") }) do
+				if parent then
+					local existing = parent:FindFirstChild(GUI_NAME)
+					if existing then
+						pcall(function()
+							existing:Destroy()
+						end)
+					end
+				end
 			end
 			bossLabel = nil
 			fragLabel = nil
 			ascLabel = nil
+			deityLabel = nil
+			omniLabel = nil
 			lastBosses = {}
 			lastFrag = -1
 			lastAsc = nil
+			lastDeity = nil
+			lastOmni = nil
 		end
 		local function apply(on)
 			destroy()
 			if not on then
 				return
 			end
-			local parent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-			if not parent then
-				return
-			end
 			local gui = Instance.new("ScreenGui")
 			gui.Name = GUI_NAME
 			gui.IgnoreGuiInset = true
-			gui.DisplayOrder = 550
+			gui.DisplayOrder = 9002
 			gui.ResetOnSpawn = false
-			gui.Parent = parent
+			pcall(function()
+				gui.Parent = game:GetService("CoreGui")
+			end)
+			if not gui.Parent then
+				local parent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+				if not parent then
+					return
+				end
+				gui.Parent = parent
+			end
 			local frame = Instance.new("Frame")
-			frame.Size = UDim2.fromOffset(320, 88)
-			frame.Position = UDim2.new(1, -330, 1, -98)
+			frame.Size = UDim2.fromOffset(320, 128)
+			frame.Position = UDim2.new(1, -330, 1, -138)
 			frame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 			frame.BackgroundTransparency = 0.25
 			frame.BorderSizePixel = 0
@@ -5820,6 +6185,8 @@ end
 			bossLabel.TextYAlignment = Enum.TextYAlignment.Top
 			fragLabel = makeRow(48, "Corrupt Frag")
 			ascLabel = makeRow(68, "Asc Relic")
+			deityLabel = makeRow(88, "Deity Essence")
+			omniLabel = makeRow(108, "Omni Chest")
 			refresh()
 			running = true
 			task.spawn(function()
@@ -5836,6 +6203,8 @@ end
 			refresh = refresh,
 			models = currentBossModels,
 			names = currentBosses,
+			deity = currentDeityEssence,
+			omni = currentOmniChest,
 		}
 	end)()
 TMS_TOOL_KEEP.TOOL_URLS = TOOL_URLS
@@ -6005,6 +6374,209 @@ local function runFragmentFarm()
 	state.chest.fragRunning = false
 	notify(
 		"MineShaft farm off",
+		string.format("%d collected, %d missed", taken, misses),
+		"check"
+	)
+end
+local WORLD_INTERVAL = 0.5
+local function fireWorldInstance(inst)
+	local fired = 0
+	local ok, prompt = pcall(function()
+		return inst:FindFirstChildOfClass("ProximityPrompt")
+			or inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+	end)
+	if ok and prompt then
+		local armed = false
+		pcall(function()
+			prompt.HoldDuration = 0
+			prompt.MaxActivationDistance = 64
+			prompt.RequiresLineOfSight = false
+			prompt.Enabled = true
+			armed = true
+		end)
+		local firedOk = pcall(function()
+			FIRE_PROMPT(prompt)
+		end)
+		if firedOk and (armed or prompt.Parent ~= nil) then
+			fired += 1
+		end
+	end
+	local okClick, click = pcall(function()
+		if inst:IsA("ClickDetector") then
+			return inst
+		end
+		return inst:FindFirstChildOfClass("ClickDetector")
+			or inst:FindFirstChildWhichIsA("ClickDetector", true)
+	end)
+	if okClick and click and TMS.fireClickDetector(click) then
+		fired += 1
+	end
+	return fired
+end
+local function worldHandle(inst)
+	if inst:IsA("BasePart") then
+		return inst
+	end
+	if inst:IsA("Tool") then
+		local handle = inst:FindFirstChild("Handle")
+		if handle and handle:IsA("BasePart") then
+			return handle
+		end
+	end
+	local ok, prompt = pcall(function()
+		return inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+	end)
+	if ok and prompt then
+		local parent = prompt.Parent
+		if parent and parent:IsA("BasePart") then
+			return parent
+		end
+	end
+	local okPart, part = pcall(function()
+		return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+	end)
+	if okPart and part and part:IsA("BasePart") then
+		return part
+	end
+	return nil
+end
+local function eachWorldMap()
+	local out = {}
+	local seen = {}
+	local function add(inst)
+		if not inst or seen[inst] then
+			return
+		end
+		seen[inst] = true
+		local ok, live = pcall(function()
+			return inst.Parent ~= nil and inst:IsDescendantOf(workspace)
+		end)
+		if not ok or not live then
+			return
+		end
+		local handle = worldHandle(inst)
+		if handle and handle.Parent then
+			out[#out + 1] = { model = inst, handle = handle }
+		end
+	end
+	local alert = state.spawnAlert
+	if alert then
+		if type(alert.deity) == "function" then
+			local ok, inst = pcall(alert.deity)
+			if ok then
+				add(inst)
+			end
+		end
+		if type(alert.omni) == "function" then
+			local ok, inst = pcall(alert.omni)
+			if ok then
+				add(inst)
+			end
+		end
+	end
+	return out
+end
+local function runWorldMapFarm()
+	if state.chest.worldMapRunning then
+		return
+	end
+	state.chest.worldMapRunning = true
+	local taken, misses = 0, 0
+	local lastRun = 0
+	local coord = G.__TMS_FARM_COORD
+	if type(coord) ~= "table" then
+		coord = {}
+		G.__TMS_FARM_COORD = coord
+	end
+	local function releasePriority()
+		if not coord.worldBusy then
+			return
+		end
+		local char = LocalPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root and coord.worldHome then
+			pcall(function()
+				root.CFrame = coord.worldHome
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+			end)
+		end
+		coord.worldHome = nil
+		coord.worldBusy = false
+		coord.worldClaimed = nil
+	end
+	while state.chest.autoWorldMap do
+		local now = os.clock()
+		if now - lastRun >= WORLD_INTERVAL then
+			lastRun = now
+			local found = eachWorldMap()
+			state.debug.worldSeen = #found
+			if #found > 0 then
+				if not coord.worldBusy then
+					local char = LocalPlayer.Character
+					local root = char and char:FindFirstChild("HumanoidRootPart")
+					if root then
+						coord.worldHome = root.CFrame
+						coord.worldBusy = true
+						coord.worldClaimed = now
+						notify("WorldMap Farm", "Top priority - collecting spawns.", "package-open")
+					end
+				end
+				for _, entry in ipairs(found) do
+					if not state.chest.autoWorldMap then
+						break
+					end
+					local char = LocalPlayer.Character
+					local root = char and char:FindFirstChild("HumanoidRootPart")
+					if root and entry.handle.Parent then
+						local dist = (root.Position - entry.handle.Position).Magnitude
+						pcall(function()
+							root.AssemblyLinearVelocity = Vector3.zero
+							root.AssemblyAngularVelocity = Vector3.zero
+							root.CFrame = entry.handle.CFrame + Vector3.new(0, 3, 0)
+						end)
+						task.wait(0.2)
+						local fired = fireWorldInstance(entry.model)
+						local okGone, gone = pcall(function()
+							return entry.handle.Parent == nil or not entry.handle:IsDescendantOf(workspace)
+						end)
+						if okGone and gone then
+							taken = taken + 1
+							state.debug.worldTaken = taken
+							notify(
+								"WorldMap collected",
+								string.format("%d taken, %.0f studs away", taken, dist),
+								"package-open"
+							)
+							TMS_TOOL_KEEP.buildChestESP()
+						else
+							misses = misses + 1
+							state.debug.worldMissed = misses
+							if fired == 0 then
+								notify(
+									"WorldMap has no trigger",
+									string.format("%.0f studs away, nothing to fire.", dist),
+									"alert-triangle"
+								)
+							end
+						end
+						task.wait(0.3)
+					end
+				end
+				if coord.worldBusy and now - (coord.worldClaimed or now) >= 10 then
+					releasePriority()
+				end
+			elseif coord.worldBusy then
+				releasePriority()
+				notify("WorldMap Farm", "Done - back to previous position.", "check")
+			end
+		end
+		task.wait(0.1)
+	end
+	releasePriority()
+	state.chest.worldMapRunning = false
+	notify(
+		"WorldMap farm off",
 		string.format("%d collected, %d missed", taken, misses),
 		"check"
 	)
@@ -6274,6 +6846,8 @@ local function mazeIsActive()
 end
 TMS_EVENT_KEEP.forceAutoCollectOff = forceAutoCollectOff
 TMS_EVENT_KEEP.runFragmentFarm = runFragmentFarm
+TMS_EVENT_KEEP.runWorldMapFarm = runWorldMapFarm
+TMS_EVENT_KEEP.eachWorldMap = eachWorldMap
 TMS_EVENT_KEEP.EVENT_SAFESPOT_HOLD = EVENT_SAFESPOT_HOLD
 TMS_EVENT_KEEP.EVENT_TP_ATTEMPTS = EVENT_TP_ATTEMPTS
 TMS_EVENT_KEEP.EVENT_TP_SETTLE = EVENT_TP_SETTLE
@@ -9761,273 +10335,402 @@ local function enforcePrompt(prompt)
 		end
 	end)
 end
-local AUTO_TIANTUI = false
-local CYCLE_IN_PROGRESS = false
+local TIANTUI_CHARGE = 500000
+local TIANTUI_BOSS_WAIT = 20
+local TIANTUI_STEP = 0.1
+local TIANTUI_TOP_OFFSET = 80
+local TIANTUI_START_POS = Vector3.new(4296.8247, 272.6010, -82.7016)
+local TIANTUI_MAX_CYCLES = 20
+local WS = game:GetService("Workspace")
+local function tiantuiRoot()
+	local char = Players.LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+local function tiantuiCoins()
+	local ls = Players.LocalPlayer:FindFirstChild("leaderstats")
+	if not ls then
+		return 0
+	end
+	for _, v in ipairs(ls:GetChildren()) do
+		if v:IsA("IntValue") and string.lower(v.Name) == "trollcoins" then
+			return v.Value
+		end
+	end
+	return 0
+end
+local function tiantuiRulerEntry()
+	local function fromModel(model)
+		if not model then
+			return nil
+		end
+		local prompt = nil
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("ProximityPrompt") then
+				local text = string.lower(tostring(d.ObjectText) .. " " .. tostring(d.ActionText))
+				if string.find(text, "500k", 1, true) or string.find(text, "[boss]", 1, true) then
+					prompt = d
+					break
+				end
+			end
+		end
+		local part = model:FindFirstChild("HumanoidRootPart")
+			or model:FindFirstChild("Head")
+			or model:FindFirstChildWhichIsA("BasePart", true)
+		if prompt and part then
+			return { model = model, prompt = prompt, part = part }
+		end
+		return nil
+	end
+	local lab = WS:FindFirstChild("Laboratory")
+	local npcs = lab and lab:FindFirstChild("NPCs")
+	local entry = fromModel(npcs and npcs:FindFirstChild("Ruler"))
+	if entry then
+		return entry
+	end
+	if npcs then
+		for _, child in ipairs(npcs:GetChildren()) do
+			entry = fromModel(child)
+			if entry then
+				return entry
+			end
+		end
+	end
+	local map = WS:FindFirstChild("Map folder")
+	local mapNpcs = map and map:FindFirstChild("Npcs")
+	if mapNpcs then
+		for _, child in ipairs(mapNpcs:GetChildren()) do
+			entry = fromModel(child)
+			if entry then
+				return entry
+			end
+		end
+	end
+	return nil
+end
+local function tiantuiRememberHumanoid(set, hum)
+	if not hum or not hum.Parent or not set[hum] then
+		return
+	end
+	if isPlayerHumanoid(hum) then
+		return
+	end
+	set[hum] = true
+end
+local function tiantuiSnapshotHumanoids()
+	local set = {}
+	for hum in pairs(npcHumanoids) do
+		tiantuiRememberHumanoid(set, hum)
+	end
+	local function addFolder(folder)
+		if not folder then
+			return
+		end
+		for _, child in ipairs(folder:GetChildren()) do
+			local hum = child:FindFirstChildOfClass("Humanoid")
+				or (child:IsA("Model") and child:FindFirstChildWhichIsA("Humanoid", true) or nil)
+			tiantuiRememberHumanoid(set, hum)
+		end
+	end
+	local lab = WS:FindFirstChild("Laboratory")
+	addFolder(lab and lab:FindFirstChild("NPCs"))
+	local map = WS:FindFirstChild("Map folder")
+	addFolder(map and map:FindFirstChild("Npcs"))
+	addFolder(WS:FindFirstChild("boss's"))
+	return set
+end
+local function tiantuiBossCandidates(known)
+	local found = {}
+	local seen = {}
+	local function addHum(hum)
+		if not hum or not hum.Parent or seen[hum] then
+			return
+		end
+		seen[hum] = true
+		if isPlayerHumanoid(hum) then
+			return
+		end
+		if hum.Health == math.huge or hum.MaxHealth == math.huge then
+			return
+		end
+		if known and known[hum] then
+			return
+		end
+		local model = hum.Parent
+		if not model or model == WS then
+			return
+		end
+		local name = string.lower(tostring(model.Name))
+		if string.find(name, "ruler", 1, true) and not string.find(name, "anti", 1, true) then
+			return
+		end
+		found[#found + 1] = { hum = hum, model = model }
+	end
+	local function scanFolder(folder)
+		if not folder then
+			return
+		end
+		for _, child in ipairs(folder:GetChildren()) do
+			local hum = child:FindFirstChildOfClass("Humanoid")
+				or (child:IsA("Model") and child:FindFirstChildWhichIsA("Humanoid", true) or nil)
+			addHum(hum)
+		end
+	end
+	local map = WS:FindFirstChild("Map folder")
+	scanFolder(map and map:FindFirstChild("Npcs"))
+	scanFolder(WS:FindFirstChild("boss's"))
+	scanFolder(WS:FindFirstChild("Map Boss"))
+	local lab = WS:FindFirstChild("Laboratory")
+	scanFolder(lab and lab:FindFirstChild("NPCs"))
+	for _, child in ipairs(WS:GetChildren()) do
+		local hum = child:FindFirstChildOfClass("Humanoid")
+			or (child:IsA("Model") and child:FindFirstChildWhichIsA("Humanoid", true) or nil)
+		addHum(hum)
+	end
+	return found
+end
+local function pickTiantuiBoss(known)
+	local best, bestScore = nil, -1
+	for _, entry in ipairs(tiantuiBossCandidates(known)) do
+		local name = string.lower(tostring(entry.model.Name))
+		local score = 0
+		if string.find(name, "tian", 1, true) then
+			score += 100
+		end
+		if string.find(name, "anti", 1, true) then
+			score += 60
+		end
+		if string.find(name, "boss", 1, true) then
+			score += 40
+		end
+		if entry.hum.MaxHealth >= 1000 then
+			score += 20
+		end
+		if score > bestScore then
+			best, bestScore = entry, score
+		end
+	end
+	return best
+end
+local function tiantuiArenaFor(model)
+	local part = model and (model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso") or model:FindFirstChildWhichIsA("BasePart", true))
+	if not part then
+		return nil
+	end
+	local best, bestDist = nil, math.huge
+	for _, o in ipairs(WS:GetChildren()) do
+		if o:IsA("Model") and string.find(string.lower(o.Name), "tiantuifightplace", 1, true) then
+			local d = (o:GetModelCFrame().Position - part.Position).Magnitude
+			if d < bestDist then
+				best, bestDist = o, d
+			end
+		end
+	end
+	return best
+end
+local function tiantuiClampToArena(target, model)
+	local arena = tiantuiArenaFor(model)
+	if not arena then
+		return target
+	end
+	local ok, cf, size = pcall(function()
+		return arena:GetBoundingBox()
+	end)
+	if not ok or not cf or not size then
+		return target
+	end
+	local margin = 12
+	return Vector3.new(
+		math.clamp(target.X, cf.Position.X - size.X / 2 + margin, cf.Position.X + size.X / 2 - margin),
+		target.Y,
+		math.clamp(target.Z, cf.Position.Z - size.Z / 2 + margin, cf.Position.Z + size.Z / 2 - margin)
+	)
+end
+local function tiantuiHoldAbove(model)
+	local r = tiantuiRoot()
+	if not r or not model or model.Parent == nil then
+		return false
+	end
+	local target = nil
+	local okBox, boxCF, boxSize = pcall(function()
+		return model:GetBoundingBox()
+	end)
+	if okBox and boxCF and boxSize and boxSize.Y > 0 then
+		target = Vector3.new(boxCF.Position.X, boxCF.Position.Y + boxSize.Y / 2 + TIANTUI_TOP_OFFSET, boxCF.Position.Z)
+	else
+		local part = model:FindFirstChild("HumanoidRootPart")
+			or model:FindFirstChild("Torso2")
+			or model:FindFirstChildWhichIsA("BasePart", true)
+		if not part then
+			return false
+		end
+		target = part.Position + Vector3.new(0, TIANTUI_TOP_OFFSET, 0)
+	end
+	target = tiantuiClampToArena(target, model)
+	local _, yaw = r.CFrame:ToEulerAnglesXYZ()
+	pcall(function()
+		r.AssemblyLinearVelocity = Vector3.zero
+		r.AssemblyAngularVelocity = Vector3.zero
+		r.CFrame = CFrame.new(target) * CFrame.Angles(0, yaw, 0)
+	end)
+	return true
+end
+local function tiantuiMoveToRuler(part)
+	local r = tiantuiRoot()
+	if not r or not part then
+		return false
+	end
+	local _, yaw = r.CFrame:ToEulerAnglesXYZ()
+	pcall(function()
+		r.AssemblyLinearVelocity = Vector3.zero
+		r.AssemblyAngularVelocity = Vector3.zero
+		r.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 4)) * CFrame.Angles(0, yaw, 0)
+	end)
+	return true
+end
 local function runTiantuiFarm()
 	if state.chest.tiantuiRunning then
 		return
 	end
-	if CYCLE_IN_PROGRESS then
-		notify("TianTui", "Cycle already in progress, finish current boss first.", "alert-triangle")
-		return
-	end
 	state.chest.tiantuiRunning = true
-	AUTO_TIANTUI = true
-	CYCLE_IN_PROGRESS = true
 	task.spawn(function()
-		local plr = game:GetService("Players").LocalPlayer
-		local WS = game:GetService("Workspace")
-		local stopOnKill = state.localMods.tiantuiStopOnKill ~= false
-		local autoFarm = state.localMods.tiantuiAutoFarm == true
-		local waitAfterKill = state.localMods.tiantuiWaitAfterKill or 3
-		local maxCycles = state.localMods.tiantuiMaxCycles or 0
-		local RULER_PATH = { "Map folder", "Npcs", "Rulernpc" }
-		local cycles = 0
-		local failures = 0
-		local MAX_FAILURES = 3
-		local function rulerModel()
-			local m = WS:FindFirstChild("Laboratory")
-			if m then
-				m = m:FindFirstChild("NPCs")
-			end
-			if m then
-				m = m:FindFirstChild("Ruler")
-			end
-			if m then
-				return m
-			end
-			m = WS
-			for _, step in ipairs(RULER_PATH) do
-				m = m and m:FindFirstChild(step)
-			end
-			return m
+		local startRoot = tiantuiRoot()
+		if startRoot then
+			local _, yaw = startRoot.CFrame:ToEulerAnglesXYZ()
+			pcall(function()
+				startRoot.AssemblyLinearVelocity = Vector3.zero
+				startRoot.AssemblyAngularVelocity = Vector3.zero
+				startRoot.CFrame = CFrame.new(TIANTUI_START_POS) * CFrame.Angles(0, yaw, 0)
+			end)
 		end
-		local function rulerPrompt()
-			local model = rulerModel()
-			if not model then
-				return nil
-			end
-			for _, d in ipairs(model:GetDescendants()) do
-				if d:IsA("ProximityPrompt") then
-					return d
-				end
-			end
-			return nil
-		end
-		local function trollCoins()
-			local ls = plr:FindFirstChild("leaderstats")
-			if not ls then
-				return 0
-			end
-			for _, v in ipairs(ls:GetChildren()) do
-				if v:IsA("IntValue") and string.lower(v.Name) == "trollcoins" then
-					return v.Value
-				end
-			end
-			return 0
-		end
-		local function snapshotNpcs()
-			local set = {}
-			for hum in pairs(npcHumanoids) do
-				set[hum] = true
-			end
-			return set
-		end
-		local function nearestNpc(maxDist, awayFrom)
-			local myRoot = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-			if not myRoot then
-				return nil
-			end
-			local best = nil
-			local bestDist = maxDist or 400
-			for hum in pairs(npcHumanoids) do
-				if hum.Parent and hum.Health > 0 and not isPlayerHumanoid(hum) then
-					local m = hum.Parent
-					local r = m:FindFirstChild("HumanoidRootPart")
-						or m:FindFirstChild("Torso")
-						or m:FindFirstChild("Head")
-					if r and r:IsA("BasePart") then
-						local far = true
-						if awayFrom then
-							far = (r.Position - awayFrom).Magnitude > 1000
-						end
-						if far then
-							local d = (r.Position - myRoot.Position).Magnitude
-							if d < bestDist then
-								best = hum
-								bestDist = d
-							end
-						end
-					end
-				end
-			end
-			return best
-		end
-		while AUTO_TIANTUI and state.chest.autoTiantui do
-			cycles += 1
-			state.chest.tiantuiCycles = cycles
-			local char = plr.Character
-			local root = char and char:FindFirstChild("HumanoidRootPart")
-			local model = rulerModel()
-			if not root or not model then
-				notify("TianTui", "The Ruler is not here, waiting.", "clock")
+		task.wait(1)
+		local targetCycles = math.clamp(math.floor(tonumber(state.localMods.tiantuiBossCycles) or 1), 1, TIANTUI_MAX_CYCLES)
+		local doneCycles = 0
+		notify("TianTui", string.format("Farm started. Target: %d boss(es).", targetCycles), "search")
+		while state.chest.autoTiantui and doneCycles < targetCycles do
+			local entry = tiantuiRulerEntry()
+			if not entry then
+				notify("TianTui", "Ruler not found, waiting...", "clock")
 				local waited = 0
-				while waited < 20 and AUTO_TIANTUI and state.chest.autoTiantui do
+				while waited < 15 and state.chest.autoTiantui and not tiantuiRulerEntry() do
 					task.wait(0.5)
 					waited += 0.5
-					model = rulerModel()
-					root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 				end
-				if not model or not root then
-					failures += 1
-					notify(
-						"TianTui",
-						string.format("Cycle %d could not find the Ruler (fail %d/%d).", cycles, failures, MAX_FAILURES),
-						failures >= MAX_FAILURES and "alert-triangle" or "clock"
-					)
-					if failures >= MAX_FAILURES then
-						break
-					end
-					continue
+				if not state.chest.autoTiantui then
+					break
+				end
+				entry = tiantuiRulerEntry()
+				if not entry then
+					notify("TianTui", "Ruler still missing. Stopping.", "alert-triangle")
+					break
 				end
 			end
-			local coins = trollCoins()
-			if coins < 500000 then
+			local coins = tiantuiCoins()
+			if coins < TIANTUI_CHARGE then
 				notify(
 					"TianTui",
 					string.format("Need 500k TrollCoins, you have %s. Stopping.", tostring(coins)),
 					"alert-triangle"
 				)
-				state.chest.autoTiantui = false
-				AUTO_TIANTUI = false
-				CYCLE_IN_PROGRESS = false
 				break
 			end
-			notify("TianTui", string.format("Cycle %d, going to the Ruler...", cycles), "search")
-			local mr = model:FindFirstChild("HumanoidRootPart")
-				or model:FindFirstChild("Head")
-				or model:FindFirstChildWhichIsA("BasePart")
-			if mr and root then
-				pcall(function()
-					root.CFrame = mr.CFrame * CFrame.new(0, 3, 4)
-				end)
-			end
-			local rulerPos = mr and mr.Position or nil
-			local prompt = rulerPrompt()
-			if not prompt then
-				notify("TianTui", "The Ruler has no prompt, stopping.", "alert-triangle")
-				state.chest.autoTiantui = false
-				AUTO_TIANTUI = false
-				CYCLE_IN_PROGRESS = false
-				break
-			end
+			state.chest.tiantuiCycles += 1
+			state.debug.tiantuiCycles = state.chest.tiantuiCycles
+			notify("TianTui", string.format("Boss %d/%d, charging at the Ruler...", doneCycles + 1, targetCycles), "search")
+			tiantuiMoveToRuler(entry.part)
+			task.wait(0.3)
+			local known = tiantuiSnapshotHumanoids()
 			pcall(function()
-				prompt.HoldDuration = 0
-				prompt.MaxActivationDistance = 60
+				entry.prompt.HoldDuration = 0
+				entry.prompt.MaxActivationDistance = 60
+				entry.prompt.RequiresLineOfSight = false
+				entry.prompt.Enabled = true
 			end)
-			local knownBefore = snapshotNpcs()
-			local fired = false
-			local chargeWorked = false
-			for attempt = 1, 2 do
-				if not AUTO_TIANTUI or not state.chest.autoTiantui then break end
-				if prompt.Parent then
-					local ok = pcall(function()
-						TMS.firePrompt(prompt)
-					end)
-					if ok then
-						fired = true
-					end
-				end
-				task.wait(1.2)
-				local after = trollCoins()
-				if after < coins then
-					chargeWorked = true
+			local charged = false
+			for attempt = 1, 3 do
+				if not state.chest.autoTiantui then
 					break
-				elseif attempt == 1 then
+				end
+				if entry.prompt.Parent then
+					pcall(function()
+						TMS.firePrompt(entry.prompt)
+					end)
+				end
+				task.wait(0.8)
+				if tiantuiCoins() < coins then
+					charged = true
+					break
+				end
+				if attempt < 3 then
 					notify("TianTui", "Charge didn't register, retrying...", "clock")
-				else
-					notify("TianTui", string.format("No charge went through (%s TrollCoins left).", tostring(after)), "alert-triangle")
 				end
 			end
-			if not fired then
-				notify("TianTui", "Could not fire the Ruler's prompt.", "alert-triangle")
+			if not charged then
+				state.debug.tiantuiChargeFails += 1
+				notify("TianTui", "Charge failed. Stopping.", "alert-triangle")
+				break
 			end
-			local boss = nil
+			if not state.chest.autoTiantui then
+				break
+			end
+			local bossEntry = nil
 			local waited = 0
-			while waited < 25 and AUTO_TIANTUI and state.chest.autoTiantui do
+			while waited < TIANTUI_BOSS_WAIT and state.chest.autoTiantui do
+				bossEntry = pickTiantuiBoss(known)
+				if bossEntry then
+					break
+				end
 				task.wait(0.25)
 				waited += 0.25
-				for hum in pairs(npcHumanoids) do
-					if not knownBefore[hum] and hum.Parent and hum.Health > 0 and not isPlayerHumanoid(hum) then
-						boss = hum
+			end
+			if not state.chest.autoTiantui then
+				break
+			end
+			if not bossEntry then
+				notify("TianTui", "No boss appeared. Stopping.", "alert-triangle")
+				break
+			end
+			state.debug.tiantuiBossFound += 1
+			local bossName = tostring(bossEntry.model.Name)
+			state.chest.tiantuiBossName = bossName
+			local deadStreak = 0
+			local killTime = 0
+			while bossEntry.hum.Parent and killTime < 1 do
+				tiantuiHoldAbove(bossEntry.model)
+				if bossEntry.hum.Health > 0 then
+					deadStreak = 0
+					pcall(function()
+						bossEntry.hum.Health = 0
+					end)
+				else
+					deadStreak += TIANTUI_STEP
+					if deadStreak >= 0.5 then
 						break
 					end
 				end
-				if boss then
-					break
-				end
+				killTime += TIANTUI_STEP
+				task.wait(TIANTUI_STEP)
 			end
-			if not boss then
-				boss = nearestNpc(400, rulerPos)
-			end
-			if not boss then
-				notify(
-					"TianTui",
-					string.format("No boss after the teleport (fail %d/%d).", failures + 1, MAX_FAILURES),
-					"alert-triangle"
-				)
-				failures += 1
-				if failures >= MAX_FAILURES then
-					notify("TianTui", "Stopping after 3 failures.", "alert-triangle")
-					break
-				end
-				continue
-			end
-			failures = 0
-			local bossName = boss.Parent and boss.Parent.Name or "?"
-			state.chest.tiantuiBossName = bossName
-			notify("TianTui", "Boss found: " .. bossName .. ". Insta kill on.", "check")
-			state.driveInstaKill(true)
-			local killed = false
-			local passes = 0
-			while AUTO_TIANTUI and state.chest.autoTiantui do
-				passes += 1
-				task.wait(0.1)
-				if passes > 900 then
-					notify("TianTui", "Still alive after 90s, turning insta kill off.", "alert-triangle")
-					break
-				end
-				if boss.Parent == nil or boss.Health <= 0 then
-					killed = true
-					break
-				end
-			end
-			state.driveInstaKill(false)
-			task.wait(2)
-			if killed then
-				notify("TianTui", string.format("Cycle %d killed %s.", cycles, bossName), "check")
-				if stopOnKill and not autoFarm then
-					state.chest.autoTiantui = false
-					AUTO_TIANTUI = false
-					break
-				end
-			else
-				notify("TianTui", string.format("Cycle %d over.", cycles), "clock")
-			end
-			if maxCycles > 0 and cycles >= maxCycles then
-				notify("TianTui", string.format("Reached max cycles (%d). Stopping.", maxCycles), "clock")
-				state.chest.autoTiantui = false
-				AUTO_TIANTUI = false
-				CYCLE_IN_PROGRESS = false
+			if bossEntry.hum.Parent and bossEntry.hum.Health > 0 then
+				tiantuiHoldAbove(bossEntry.model)
+				notify("TianTui", "Boss " .. bossName .. " is still alive. Stopping here.", "alert-triangle")
 				break
 			end
-			task.wait(waitAfterKill)
+			doneCycles += 1
+			state.debug.tiantuiKills += 1
+			notify("TianTui", string.format("Boss %d/%d killed %s.", doneCycles, targetCycles, bossName), "check")
+			if not state.chest.autoTiantui then
+				break
+			end
+			if doneCycles >= targetCycles then
+				break
+			end
+			notify("TianTui", string.format("%d/%d done, continuing...", doneCycles, targetCycles), "clock")
+			task.wait(1)
 		end
-		AUTO_TIANTUI = false
-		CYCLE_IN_PROGRESS = false
-		state.driveInstaKill(false)
+		state.chest.autoTiantui = false
 		state.chest.tiantuiRunning = false
-		notify("TianTui", "Farm stopped.", "check")
+		state.setToggle("tiantuiAuto", false)
+		notify("TianTui", doneCycles > 0 and string.format("%d boss(es) complete. Farm stopped.", doneCycles) or "Farm stopped.", "check")
 	end)
 end
 local function enforceAllPrompts()
@@ -10151,6 +10854,40 @@ SectionChestCollect:Toggle({
 		end
 	end,
 })
+local chestSkipDropdown = nil
+local function refreshChestSkipDropdown()
+	if not chestSkipDropdown or type(chestSkipDropdown.Refresh) ~= "function" then
+		return false
+	end
+	local values = discoveredChestNames()
+	local ok = pcall(function()
+		chestSkipDropdown:Refresh(values)
+	end)
+	return ok
+end
+chestSkipDropdown = SectionChestCollect:Dropdown({
+	Title = "Do not auto-open",
+	Desc = "Pick chests to leave closed",
+	Values = discoveredChestNames(),
+	Value = state.chest.skipOpenTools or {},
+	Multi = true,
+	AllowNone = true,
+	Flag = "chestSkipOpenTools",
+	Callback = function(v)
+		setChestSkipList(v)
+		notify("Chests", string.format("%d chest type(s) excluded", #state.chest.skipOpenTools), "shield")
+	end,
+})
+state.uiToggles.chestSkipOpen = chestSkipDropdown
+SectionChestCollect:Button({
+	Title = "Refresh chest list",
+	Icon = "refresh-cw",
+	Variant = "Secondary",
+	Callback = function()
+		refreshChestSkipDropdown()
+		notify("Chests", "Chest list refreshed", "refresh-cw")
+	end,
+})
 SectionChestCollect:Slider({
 	Title = "TP speed",
 	Value = { Min = 1, Max = 4, Default = 1 },
@@ -10217,6 +10954,21 @@ SectionFragment:Toggle({
 		state.chest.autoFragment = v
 		if v then
 			task.spawn(TMS_EVENT_KEEP.runFragmentFarm)
+		end
+	end,
+})
+local SectionWorldMap = TabChests:Section({
+	Title = "WorldMap Farm",
+	Icon = "map",
+})
+SectionWorldMap:Toggle({
+	Title = "Auto Collect Deity Essence,Omni Chest",
+	Value = state.chest.autoWorldMap,
+	Flag = "autoWorldMap",
+	Callback = function(v)
+		state.chest.autoWorldMap = v
+		if v then
+			task.spawn(TMS_EVENT_KEEP.runWorldMapFarm)
 		end
 	end,
 })
@@ -10929,54 +11681,27 @@ SectionSansta:Button({
 	end,
 })
 local SectionTiantui = TabChests:Section({
-	Title = "TianTui Farm (Need 500k Trollcoins)",
+	Title = "Tiantui Farm",
 	Icon = "skull",
 })
-SectionTiantui:Toggle({
-	Title = "Auto farm TianTui",
+state.uiToggles.tiantuiAuto = SectionTiantui:Toggle({
+	Title = "Auto Farm TianTui",
 	Value = state.chest.autoTiantui,
 	Flag = "tiantuiAuto",
 	Callback = function(v)
 		state.chest.autoTiantui = v
 		if v then
 			task.spawn(runTiantuiFarm)
-		else
-			state.chest.tiantuiRunning = false
 		end
 	end,
 })
-SectionTiantui:Toggle({
-	Title = "Stop after one kill",
-	Value = true,
-	Flag = "tiantuiStopOnKill",
-	Callback = function(v)
-		state.localMods.tiantuiStopOnKill = v
-	end,
-})
-SectionTiantui:Toggle({
-	Title = "Auto Farm Mode (loop after kill)",
-	Value = state.localMods.tiantuiAutoFarm,
-	Flag = "tiantuiAutoFarm",
-	Callback = function(v)
-		state.localMods.tiantuiAutoFarm = v
-	end,
-})
 SectionTiantui:Slider({
-	Title = "Wait After Kill (seconds)",
-	Value = { Min = 1, Max = 30, Default = 6 },
+	Title = "Boss Cycles Per Toggle (500k each)",
+	Value = { Min = 1, Max = TIANTUI_MAX_CYCLES, Default = 1 },
 	Step = 1,
-	Flag = "tiantuiWaitAfterKill",
+	Flag = "tiantuiBossCycles",
 	Callback = function(v)
-		state.localMods.tiantuiWaitAfterKill = v
-	end,
-})
-SectionTiantui:Slider({
-	Title = "Max Cycles (0 = unlimited)",
-	Value = { Min = 0, Max = 100, Default = 0 },
-	Step = 1,
-	Flag = "tiantuiMaxCycles",
-	Callback = function(v)
-		state.localMods.tiantuiMaxCycles = v
+		state.localMods.tiantuiBossCycles = math.clamp(math.floor(v or 1), 1, TIANTUI_MAX_CYCLES)
 	end,
 })
 local SectionWhatOnceFarm = TabSubsPlace:Section({
@@ -12447,11 +13172,19 @@ SectionChara:Slider({
 		state.combat.fishAxeDelay = v / 100
 	end,
 })
-local SectionMobCombo = TabCombat:Section({ Title = "Mob Combo", Icon = "sparkles" })
+local SectionMobCombo = TabCombat:Section({ Title = "Troll Combo", Icon = "sparkles" })
 local mobComboRunning = false
 local mobComboConnection
-SectionMobCombo:Toggle({
-	Title = "Mob Combo (for Gojo, Ruler, etc.)",
+local function findKatanaCombo(root)
+	local katana = root and root:FindFirstChild("Katana")
+	local combo = katana and katana:FindFirstChild("Combo")
+	if combo and combo:FindFirstChild("C0") and combo:FindFirstChild("C1") then
+		return combo
+	end
+	return nil
+end
+state.uiToggles.mobCombo = SectionMobCombo:Toggle({
+	Title = "Troll Combo (for Gojo, Ruler, etc.)",
 	Value = state.combat.mobCombo,
 	Flag = "mobCombo",
 	Callback = function(v)
@@ -12463,7 +13196,17 @@ SectionMobCombo:Toggle({
 				if not mobComboRunning then return end
 				if tick() - lastRun < (state.combat.mobComboDelay or 0.05) then return end
 				lastRun = tick()
-				local char = game:GetService("Players").LocalPlayer.Character
+				local player = game:GetService("Players").LocalPlayer
+				local char = player and player.Character
+				local backpack = player and player:FindFirstChild("Backpack")
+				local katanaCombo = findKatanaCombo(char) or findKatanaCombo(backpack)
+				if katanaCombo then
+					pcall(function() katanaCombo.C0:FireServer() end)
+					pcall(function() katanaCombo.C1:FireServer() end)
+					state.combat.trollComboFires = (state.combat.trollComboFires or 0) + 1
+					state.combat.trollComboLast = os.clock()
+					return
+				end
 				if not char then return end
 				local combat = char:FindFirstChild("Combat")
 				local combo = combat and combat:FindFirstChild("Combo")
@@ -12998,6 +13741,18 @@ SectionRejoin:Button({
 	Variant = "Secondary",
 	Callback = state.lowPlayerHop,
 })
+local SectionAnti = TabSettings:Section({ Title = "Anti detection", Icon = "eye" })
+SectionAnti:Toggle({
+	Title = "Anti staff join",
+	Desc = "Hop servers when a staff or owner name/title joins.",
+	Value = state.anti.admin,
+	Flag = "antiStaff",
+	Callback = function(v)
+		state.anti.admin = v
+		saveAntiConfig()
+		notify("Anti staff", v and "Enabled." or "Disabled.", "eye")
+	end,
+})
 if not IS_MOBILE then
 	local SectionKeybind = TabSettings:Section({ Title = "Menu keybind", Icon = "keyboard" })
 	SectionKeybind:Keybind({
@@ -13468,6 +14223,7 @@ do
 	G.__TMS_FARM_COORD.doorsBusy = false
 	G.__TMS_FARM_COORD.doorsPending = false
 	G.__TMS_FARM_COORD.fragBusy = false
+	G.__TMS_FARM_COORD.worldBusy = false
 	local function doorPosition(prompt)
 		local parent = prompt.Parent
 		if parent and parent:IsA("BasePart") then
@@ -13501,7 +14257,7 @@ do
 		end
 		local prox = G.__TMS_DOORS_PROX
 		local coordNow = G.__TMS_FARM_COORD
-		if coordNow and coordNow.fragBusy then
+		if coordNow and (coordNow.fragBusy or coordNow.worldBusy) then
 			return 0
 		end
 		local now = os.clock()
@@ -13509,7 +14265,7 @@ do
 		local anyActive = false
 		for _, entry in ipairs(folder:GetChildren()) do
 			local coordNow2 = G.__TMS_FARM_COORD
-			if coordNow2 and coordNow2.fragBusy then
+			if coordNow2 and (coordNow2.fragBusy or coordNow2.worldBusy) then
 				break
 			end
 			if entry:IsA("BasePart") then
@@ -13541,7 +14297,7 @@ do
 					local pos = doorPosition(lead) or entry.Position
 					for _ = 1, 2 do
 						local coordNow3 = G.__TMS_FARM_COORD
-						if coordNow3 and coordNow3.fragBusy then
+						if coordNow3 and (coordNow3.fragBusy or coordNow3.worldBusy) then
 							break
 						end
 						pcall(function()
@@ -13579,7 +14335,7 @@ do
 		prox.running = true
 		while prox.on do
 			local coord = G.__TMS_FARM_COORD
-			if coord and coord.fragBusy then
+			if coord and (coord.fragBusy or coord.worldBusy) then
 				task.wait(0.2)
 			else
 				pcall(prox.open)
@@ -14350,6 +15106,10 @@ local function release()
 	end
 	state.chest.autoFragment = false
 	state.chest.fragRunning = false
+	state.chest.autoWorldMap = false
+	state.chest.worldMapRunning = false
+	state.chest.autoTiantui = false
+	state.chest.tiantuiRunning = false
 	state.chest.autoCollect = false
 	if state.ascend and state.ascend.stop then
 		pcall(state.ascend.stop)
@@ -14365,6 +15125,9 @@ local function release()
 		coord.fragBusy = false
 		coord.fragHome = nil
 		coord.fragClaimed = nil
+		coord.worldBusy = false
+		coord.worldHome = nil
+		coord.worldClaimed = nil
 	end
 	pcall(applyInvisible, false)
 	stopAntiAfk()
@@ -14382,6 +15145,7 @@ local function release()
 		end)
 		espGui = nil
 	end
+	state.driveInstaKill(false)
 	stopKill()
 	pcall(state.aimbotStop)
 	if keybindConn then
@@ -14401,6 +15165,9 @@ local function release()
 	TMS_TOOL_KEEP.stopChestWatcher()
 	stopPromptHelper()
 	TMS_TOOL_KEEP.clearChestESP()
+	if type(state.anti.stop) == "function" then
+		pcall(state.anti.stop)
+	end
 	state.clock.destroy()
 	state.perf.destroy()
 	state.spawnAlert.destroy()
@@ -14462,10 +15229,28 @@ G.__TMS_CHEST = {
 	isFragment = TMS_TOOL_KEEP.isFragmentName,
 	fragRun = TMS_EVENT_KEEP.runFragmentFarm,
 	fragOff = TMS_EVENT_KEEP.forceAutoCollectOff,
+	worldRun = TMS_EVENT_KEEP.runWorldMapFarm,
+	worldSpawns = TMS_EVENT_KEEP.eachWorldMap,
 	tpScan = TMS_TOOL_KEEP.scanTeleports,
 	tpGroups = TMS_TOOL_KEEP.teleportGroups,
 	tpGo = TMS_TOOL_KEEP.goToDestination,
 	openTools = TMS_TOOL_KEEP.openChestTools,
+	skip = function()
+		return state.chest.skipOpenTools or {}
+	end,
+	setSkip = function(list)
+		setChestSkipList(list)
+		local dropdown = state.uiToggles.chestSkipOpen
+		if dropdown and type(dropdown.Select) == "function" then
+			pcall(function()
+				dropdown:Select(list)
+			end)
+		end
+	end,
+	discover = discoveredChestNames,
+	isSkipped = function(name)
+		return chestToolSkipped({ Name = name })
+	end,
 	startSweep = TMS_TOOL_KEEP.startChestSweep,
 	stopSweep = TMS_TOOL_KEEP.stopChestSweep,
 	sweeping = function()
@@ -14485,6 +15270,15 @@ G.__TMS_CHEST = {
 		end
 		return n
 	end,
+}
+G.__TMS_TIANTUI = {
+	run = runTiantuiFarm,
+	ruler = tiantuiRulerEntry,
+	boss = function()
+		local entry = pickTiantuiBoss(nil)
+		return entry and entry.model or nil
+	end,
+	above = tiantuiHoldAbove,
 }
 G.__TMS_ASCEND = {
 	start = function()
