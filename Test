@@ -3162,6 +3162,7 @@ end
 -- limit, so the rest of the file runs inside nested functions. Locals
 -- declared above remain visible inside them as upvalues.
 local function __tmsPart2()
+local __tmsPart3
 local VFX_CLASSES = {
 	ParticleEmitter = true,
 	Beam = true,
@@ -6743,7 +6744,7 @@ local function eventHostilesNear()
 	end
 	return n
 end
-local function __tmsPart3()
+function __tmsPart3()
 local function eventHealth()
 	local char = LocalPlayer.Character
 	local h = char and char:FindFirstChildOfClass("Humanoid")
